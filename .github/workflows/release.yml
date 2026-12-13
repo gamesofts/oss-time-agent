@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: maven
+
+      - name: Test OSS SDK compatibility profiles
+        run: |
+          for profile in oss-compat-3_8 oss-compat-3_11 oss-compat-3_15 oss-compat-3_18; do
+            echo "=== Testing profile: ${profile} ==="
+            mvn -B -P"${profile}" test
+          done
+
+      - name: Package agent and verify jars
+        run: |
+          chmod +x ./build.sh
+          ./build.sh
+
+      - name: Verify artifacts and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          agent_jar=""
+          verify_jar=""
+          for f in target/oss-time-agent-*.jar; do
+            case "$f" in
+              *-verify.jar|target/original-*.jar) ;;
+              *) agent_jar="$f"; break ;;
+            esac
+          done
+          for f in target/oss-time-agent-*-verify.jar; do
+            verify_jar="$f"
+            break
+          done
+
+          if [[ -z "$agent_jar" || ! -f "$agent_jar" ]]; then
+            echo "Agent jar not found under target/" >&2
+            exit 1
+          fi
+          if [[ -z "$verify_jar" || ! -f "$verify_jar" ]]; then
+            echo "Verify jar not found under target/" >&2
+            exit 1
+          fi
+
+          echo "Agent jar : $agent_jar"
+          echo "Verify jar: $verify_jar"
+          javap -v -cp "$agent_jar" com.gamesofts.osstimeagent.OssTimeAgent | grep "major version"
+
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "$agent_jar" "$verify_jar" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "$agent_jar" "$verify_jar" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
