@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.gamesofts</groupId>
   <artifactId>oss-time-agent</artifactId>
-  <version>1.0.0</version>
+  <version>1.0.1</version>
   <name>oss-time-agent</name>
   <packaging>jar</packaging>
 

@@ -101,6 +101,7 @@ public final class OssAsmPatcher {
         public boolean serviceClientResignRetryPatched;
         public boolean clientConfigClockSkewPatched;
         public boolean clientConfigTickOffsetHookPatched;
+        public boolean clientConfigGetTickOffsetPatched;
     }
 
     private static final class OssOperationVisitor extends ClassVisitor {
@@ -182,6 +183,16 @@ public final class OssAsmPatcher {
             super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String",
                     "equals", "(Ljava/lang/Object;)Z", false);
             super.visitJumpInsn(Opcodes.IFEQ, fallthrough);
+
+            // Calibrate agent clock & client config from RequestTimeTooSkewed ServerTime / Date header
+            // even on SDK versions (< 3.18.3) or configs where SDK auto-correct is unavailable or disabled.
+            super.visitVarInsn(Opcodes.ALOAD, 0);
+            super.visitVarInsn(Opcodes.ALOAD, 1);
+            super.visitVarInsn(Opcodes.ALOAD, 2);
+            super.visitVarInsn(Opcodes.ALOAD, 3);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE_OWNER,
+                    "onRequestTimeTooSkewed",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V", false);
 
             // if (retries != 0) goto fallthrough;
             super.visitVarInsn(Opcodes.ILOAD, 4);
@@ -376,7 +387,29 @@ public final class OssAsmPatcher {
             if ("setTickOffset".equals(name) && "(J)V".equals(desc)) {
                 return new ClientConfigurationSetTickOffsetVisitor(mv, stats);
             }
+            if ("getTickOffset".equals(name) && "()J".equals(desc)) {
+                return new ClientConfigurationGetTickOffsetVisitor(mv, stats);
+            }
             return mv;
+        }
+    }
+
+    private static final class ClientConfigurationGetTickOffsetVisitor extends MethodVisitor {
+        private final PatchStats stats;
+
+        private ClientConfigurationGetTickOffsetVisitor(MethodVisitor mv, PatchStats stats) {
+            super(Opcodes.ASM5, mv);
+            this.stats = stats;
+        }
+
+        public void visitInsn(int opcode) {
+            if (opcode == Opcodes.LRETURN) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE_OWNER,
+                        "resolveTickOffsetMillis", "(J)J", false);
+                stats.classModified = true;
+                stats.clientConfigGetTickOffsetPatched = true;
+            }
+            super.visitInsn(opcode);
         }
     }
 

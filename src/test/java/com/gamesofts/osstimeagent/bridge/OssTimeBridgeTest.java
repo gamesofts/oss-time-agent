@@ -243,6 +243,126 @@ public class OssTimeBridgeTest {
         Assert.assertEquals(cfg.tickOffset, handler.signerParams.tickOffset);
     }
 
+    @Test
+    public void testResignForRetryRestoresValidDateHeaderForLegacySignerWithoutSignerParams() throws Exception {
+        OssTimeBridge.resetPreSyncStateForTest();
+        final long serverTime = System.currentTimeMillis() + 2L * 60L * 60L * 1000L;
+        final com.gamesofts.osstimeagent.time.RealTimeClock clock = new com.gamesofts.osstimeagent.time.RealTimeClock();
+        clock.updateBaseTimeAuthoritative(serverTime);
+        OssTimeBridge.installClock(clock);
+
+        FakeClientConfiguration cfg = new FakeClientConfiguration();
+        cfg.setTickOffset(serverTime);
+        FakeServiceClient client = new FakeServiceClient(cfg);
+        FakeRequestMessage req = new FakeRequestMessage();
+        req.headers.put("Date", "Thu, 01 Jan 1970 00:00:00 GMT");
+        req.headers.put("Authorization", "OSS old:sig");
+
+        FakeLegacySigner legacySigner = new FakeLegacySigner();
+        FakeGenericExecutionContext ctx = new FakeGenericExecutionContext();
+        ctx.signer = legacySigner;
+
+        OssTimeBridge.resignForRetry(client, req, ctx, 1);
+
+        Assert.assertEquals(1, legacySigner.signCalls);
+        Assert.assertNotNull("Date must be populated before legacy signer signs", legacySigner.dateSeenDuringSign);
+        Assert.assertTrue(legacySigner.dateSeenDuringSign.endsWith("GMT"));
+        Assert.assertEquals(legacySigner.dateSeenDuringSign, req.headers.get("Date"));
+        Assert.assertNotEquals("Thu, 01 Jan 1970 00:00:00 GMT", req.headers.get("Date"));
+        Assert.assertEquals("OSS legacy:" + legacySigner.dateSeenDuringSign, req.headers.get("Authorization"));
+    }
+
+    @Test
+    public void testBeforeInitialSignRefreshesDateHeaderForLegacySignerOnFirstAndSubsequentCalls() throws Exception {
+        final long serverTime = System.currentTimeMillis() + 3L * 60L * 60L * 1000L;
+        final com.gamesofts.osstimeagent.time.RealTimeClock clock = new com.gamesofts.osstimeagent.time.RealTimeClock();
+        OssTimeBridge.installClock(clock);
+        OssTimeBridge.installEndpointTimeSyncerForTest(new OssTimeBridge.EndpointTimeSyncer() {
+            public com.gamesofts.osstimeagent.time.OssEndpointTimeSync.SyncResult sync(URI endpoint, com.gamesofts.osstimeagent.time.RealTimeClock c) {
+                c.updateBaseTimeAuthoritative(serverTime);
+                return com.gamesofts.osstimeagent.time.OssEndpointTimeSync.SyncResult.success(serverTime, "HEAD");
+            }
+        });
+        OssTimeBridge.resetPreSyncStateForTest();
+
+        FakeClientConfiguration cfg = new FakeClientConfiguration();
+        FakeServiceClient client = new FakeServiceClient(cfg);
+        FakeGenericExecutionContext ctx = new FakeGenericExecutionContext();
+        ctx.signer = new FakeLegacySigner();
+
+        FakeRequestMessage req1 = new FakeRequestMessage();
+        req1.endpoint = new URI("https://oss-cn-hangzhou.aliyuncs.com/");
+        req1.headers.put("Date", "Thu, 01 Jan 1970 00:00:00 GMT");
+
+        OssTimeBridge.beforeInitialSign(client, req1, ctx);
+        String date1 = (String) req1.headers.get("Date");
+        Assert.assertNotNull(date1);
+        Assert.assertNotEquals("Thu, 01 Jan 1970 00:00:00 GMT", date1);
+        Assert.assertTrue(date1.endsWith("GMT"));
+
+        // Second request built with a stale lowercase/old Date header (e.g. after runtime clock jump)
+        FakeRequestMessage req2 = new FakeRequestMessage();
+        req2.endpoint = new URI("https://oss-cn-hangzhou.aliyuncs.com/");
+        req2.headers.put("date", "Thu, 01 Jan 1970 00:00:00 GMT");
+
+        OssTimeBridge.beforeInitialSign(client, req2, ctx);
+        Assert.assertFalse("stale lowercase date header must be removed", req2.headers.containsKey("date"));
+        String date2 = (String) req2.headers.get("Date");
+        Assert.assertNotNull(date2);
+        Assert.assertNotEquals("Thu, 01 Jan 1970 00:00:00 GMT", date2);
+        Assert.assertTrue(date2.endsWith("GMT"));
+    }
+
+    @Test
+    public void testOnRequestTimeTooSkewedExtractsServerTimeFromRawXmlAndResponseDate() throws Exception {
+        OssTimeBridge.resetPreSyncStateForTest();
+        final com.gamesofts.osstimeagent.time.RealTimeClock clock = new com.gamesofts.osstimeagent.time.RealTimeClock();
+        OssTimeBridge.installClock(clock);
+
+        FakeClientConfiguration cfg = new FakeClientConfiguration();
+        FakeServiceClient client = new FakeServiceClient(cfg);
+
+        FakeLegacyOssException ex = new FakeLegacyOssException(
+                "<Error><Code>RequestTimeTooSkewed</Code><ServerTime>2030-05-06T07:08:09.000Z</ServerTime></Error>");
+
+        OssTimeBridge.onRequestTimeTooSkewed(client, ex, new FakeRequestMessage(), null);
+
+        long expected2030 = 1904281689000L; // 2030-05-06T07:08:09.000Z
+        Assert.assertTrue(Math.abs(OssTimeBridge.currentTimeMillis() - expected2030) < 2000L);
+        Assert.assertTrue(Math.abs(cfg.lastSetTickOffsetArg - expected2030) < 2000L);
+
+        // Also test fallback to ResponseMessage Date header when exception has no XML/fields
+        OssTimeBridge.resetPreSyncStateForTest();
+        OssTimeBridge.installClock(new com.gamesofts.osstimeagent.time.RealTimeClock());
+        FakeResponseMessage resp = new FakeResponseMessage();
+        resp.headers.put("Date", "Mon, 06 May 2030 07:08:09 GMT");
+
+        OssTimeBridge.onRequestTimeTooSkewed(client, new Object(), new FakeRequestMessage(), resp);
+        Assert.assertTrue(Math.abs(OssTimeBridge.currentTimeMillis() - expected2030) < 2000L);
+    }
+
+    @Test
+    public void testResignForRetryDoesNotModifyUrlSignatureRequest() {
+        OssTimeBridge.resetPreSyncStateForTest();
+
+        FakeClientConfiguration cfg = new FakeClientConfiguration();
+        FakeServiceClient client = new FakeServiceClient(cfg);
+        FakeRequestMessage req = new FakeRequestMessage();
+        req.useUrlSignature = true;
+        req.headers.put("Date", "keep-me");
+        req.headers.put("Authorization", "keep-auth");
+
+        FakeLegacySigner signer = new FakeLegacySigner();
+        FakeGenericExecutionContext ctx = new FakeGenericExecutionContext();
+        ctx.signer = signer;
+
+        OssTimeBridge.resignForRetry(client, req, ctx, 1);
+
+        Assert.assertEquals(0, signer.signCalls);
+        Assert.assertEquals("keep-me", req.headers.get("Date"));
+        Assert.assertEquals("keep-auth", req.headers.get("Authorization"));
+    }
+
     public static final class FakeServiceClient {
         private final FakeClientConfiguration config;
         public FakeServiceClient(FakeClientConfiguration config) { this.config = config; }
@@ -266,13 +386,32 @@ public class OssTimeBridgeTest {
         public List getSignerHandlers() { return signerHandlers; }
     }
 
+    public static final class FakeGenericExecutionContext {
+        Object signer;
+        List signerHandlers = new ArrayList();
+        public Object getSigner() { return signer; }
+        public List getSignerHandlers() { return signerHandlers; }
+    }
+
     public static final class FakeRequestMessage {
         Map headers = new HashMap();
         Boolean signedMarker;
         URI endpoint;
+        boolean useUrlSignature;
         public Map getHeaders() { return headers; }
-        public boolean isUseUrlSignature() { return false; }
+        public boolean isUseUrlSignature() { return useUrlSignature; }
         public URI getEndpoint() { return endpoint; }
+    }
+
+    public static final class FakeResponseMessage {
+        Map headers = new HashMap();
+        public Map getHeaders() { return headers; }
+    }
+
+    public static final class FakeLegacyOssException {
+        private final String rawResponseError;
+        public FakeLegacyOssException(String rawResponseError) { this.rawResponseError = rawResponseError; }
+        public String getRawResponseError() { return rawResponseError; }
     }
 
     public static final class FakeSigner {
@@ -281,6 +420,19 @@ public class OssTimeBridgeTest {
         public void sign(Object request) {
             signCalls++;
             ((FakeRequestMessage) request).signedMarker = Boolean.TRUE;
+        }
+    }
+
+    public static final class FakeLegacySigner {
+        int signCalls;
+        String dateSeenDuringSign;
+        public void sign(Object request) {
+            signCalls++;
+            FakeRequestMessage req = (FakeRequestMessage) request;
+            Object d = req.headers.get("Date");
+            dateSeenDuringSign = d instanceof String ? (String) d : null;
+            req.headers.put("Authorization", "OSS legacy:" + (dateSeenDuringSign == null ? "" : dateSeenDuringSign));
+            req.signedMarker = Boolean.TRUE;
         }
     }
 

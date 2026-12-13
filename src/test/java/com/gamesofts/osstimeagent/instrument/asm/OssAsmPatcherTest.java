@@ -44,6 +44,7 @@ public class OssAsmPatcherTest {
         Assert.assertFalse("ctor auto-correct patch not required for cross-version compatibility",
                 stats.clientConfigClockSkewPatched);
         Assert.assertTrue("setTickOffset hook patch expected", stats.clientConfigTickOffsetHookPatched);
+        Assert.assertTrue("getTickOffset patch expected", stats.clientConfigGetTickOffsetPatched);
     }
 
     private void assertPatchable(String resource, String internalName) throws Exception {
